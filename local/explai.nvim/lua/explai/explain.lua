@@ -47,20 +47,69 @@ function M.selection(opts)
     first = first,
     last = last,
     text = text,
-    where = ("%s:%s"):format(name ~= "" and name or "[No Name]", first == last and first + 1 or ("%d–%d"):format(first + 1, last + 1)),
+    where = ("%s:%s"):format(
+      name ~= "" and name or "[No Name]",
+      first == last and first + 1 or ("%d–%d"):format(first + 1, last + 1)
+    ),
   }
 end
 
+local functions = {}
+for _, name in ipairs({
+  "function_declaration",
+  "function_definition",
+  "function_item",
+  "function_expression",
+  "method_declaration",
+  "method_definition",
+  "constructor_declaration",
+  "local_function_statement",
+  "arrow_function",
+  "lambda_expression",
+  "closure_expression",
+  "func_literal",
+  "function",
+  "generator_function_declaration",
+  "method",
+  "singleton_method",
+  "anonymous_function",
+}) do
+  functions[name] = true
+end
+
+function M.enclosing(detailed)
+  local ok, node = pcall(function()
+    vim.treesitter.get_parser():parse()
+    return vim.treesitter.get_node()
+  end)
+  if ok then
+    while node do
+      if functions[node:type()] then
+        local first, _, last, col = node:range()
+        local sel = M.selection({ range = 1, line1 = first + 1, line2 = last + (col > 0 and 1 or 0) })
+        sel.text = vim.treesitter.get_node_text(node, sel.buf)
+        -- Keep a long function's popup next to the cursor, even when its end is offscreen.
+        sel.row = api.nvim_win_get_cursor(0)[1] - 1
+        return M.run(sel, detailed)
+      end
+      node = node:parent()
+    end
+  end
+  vim.notify("Explai: no enclosing function found. Select the code and press <leader>ae.", vim.log.levels.INFO)
+end
+
 local function key_for(sel, detailed, question)
-  return table.concat({
+  return vim.json.encode({
     sel.buf,
     api.nvim_buf_get_changedtick(sel.buf),
+    cfg().model,
+    cfg().effort,
     sel.first,
     sel.last,
-    #sel.text,
+    sel.text,
     detailed and 1 or 0,
     question or "",
-  }, "|")
+  })
 end
 
 local function remember(key, view)
@@ -86,8 +135,10 @@ local function build_prompt(sel, detailed, question)
 
   local task, first_line, section
   if question then
-    task = ('Answer this question about the %s code below from %s: "%s". If the code shown is not '
-      .. "enough to answer with certainty, say so and say what you would need to check."):format(lang, file, question)
+    task = (
+      'Answer this question about the %s code below from %s: "%s". If the code shown is not '
+      .. "enough to answer with certainty, say so and say what you would need to check."
+    ):format(lang, file, question)
     first_line = "**<the direct answer, one or two sentences>**"
     section = "**Why**"
   else
@@ -121,81 +172,54 @@ local function build_prompt(sel, detailed, question)
   }, "\n")
 end
 
---- Explain `sel` (from M.selection), or answer `question` about it.
-function M.run(sel, detailed, question)
-  local key = key_for(sel, detailed, question)
-
-  -- Same request while its popup is open: jump into the popup (like pressing K twice).
-  if ui.current_id() == key and not ui.is_loading() then
-    return ui.focus()
-  end
-  local cached = cache[key]
-  if cached then
-    cached.anchor.win = sel.win
-    return ui.show(cached)
-  end
-
-  local model = cfg().model
-  local kind = question and ("“" .. util.truncate(question, 50) .. "”") or (detailed and "Detailed" or nil)
-  local view = {
-    id = key,
-    kind = kind,
-    where = sel.where,
-    anchor = { buf = sel.buf, win = sel.win, row = sel.last },
-    highlight = { buf = sel.buf, first = sel.first, last = sel.last },
-    loading = true,
-    lines = { "_Asking " .. model .. "…_" },
-    hints = "q cancel",
-    keys = {
-      m = function()
-        if detailed then
-          return
-        end
-        ui.close()
-        if api.nvim_win_is_valid(sel.win) then
-          api.nvim_set_current_win(sel.win)
-        end
-        M.run(sel, true, question)
-      end,
-    },
-  }
-
+local function stream(view, pinned)
+  local key, settings = view.id, require("explai").settings()
   local chunks = {}
   local started = vim.uv.hrtime()
   local cancel
+  local cancelled = false
   view.on_cancel = function()
+    cancelled = true
     if cancel then
       cancel()
     end
   end
-  ui.show(view)
+  ui.show(view, pinned)
 
   cancel = copilot.stream({
-    model = model,
-    temperature = 0.2,
-    messages = {
-      { role = "system", content = SYSTEM },
-      { role = "user", content = build_prompt(sel, detailed, question) },
-    },
+    model = settings.model,
+    reasoning_effort = settings.effort,
+    responses = settings.responses,
+    messages = view.messages,
   }, function(delta)
+    if cancelled then
+      return
+    end
     table.insert(chunks, delta)
     if ui.current_id() == key then
       view.lines = vim.split(table.concat(chunks), "\n")
       ui.show(view)
     end
   end, function(err)
+    if cancelled then
+      return
+    end
+    view.on_cancel = nil
     view.loading = false
     local secs = (vim.uv.hrtime() - started) / 1e9
     if err then
+      view.failed = true
       view.lines = { "**Request failed**", "", err }
       view.hints = "q close"
     else
       local text = util.trim(table.concat(chunks))
       view.lines = vim.split(text ~= "" and text or "_No response._", "\n")
       view.plain = text
-      view.hints = (detailed and "" or "m more · ") .. "y copy · o open · q close"
-      view.meta = ("%s · %.1fs"):format(model, secs)
-      remember(key, view)
+      view.hints = (view.keys and view.keys.m and "m more · " or "") .. "y copy · o open · q close"
+      view.meta = ("%s · %.1fs"):format(settings.label, secs)
+      if not view.followup then
+        remember(key, view)
+      end
     end
     if ui.current_id() == key then
       ui.show(view)
@@ -203,6 +227,90 @@ function M.run(sel, detailed, question)
       ui.remember(view)
     end
   end)
+end
+
+function M.followup(previous, question, pinned)
+  local prior = previous.messages
+    or {
+      { role = "system", content = SYSTEM },
+      {
+        role = "user",
+        content = "Discuss this " .. (previous.kind or "code") .. " result from " .. (previous.where or "Neovim"),
+      },
+    }
+  -- Preserve the initial code snapshot and at most three recent exchanges.
+  local messages = { prior[1], prior[2] }
+  for i = math.max(3, #prior - 3), #prior do
+    table.insert(messages, prior[i])
+  end
+  table.insert(messages, { role = "assistant", content = previous.plain or table.concat(previous.lines, "\n") })
+  table.insert(messages, { role = "user", content = question })
+  stream({
+    id = "followup:" .. vim.uv.hrtime(),
+    followup = true,
+    messages = messages,
+    kind = "↳ " .. question,
+    where = previous.where,
+    anchor = vim.deepcopy(previous.anchor),
+    loading = true,
+    lines = { "_Asking " .. cfg().model .. "…_" },
+    hints = "q cancel",
+  }, pinned)
+end
+
+--- Explain `sel` (from M.selection), or answer `question` about it.
+function M.run(sel, detailed, question)
+  local key = key_for(sel, detailed, question)
+
+  -- Same request while its popup is open: jump into the popup (like pressing K twice).
+  if ui.current_id() == key and (ui.is_loading() or cache[key]) then
+    return ui.focus()
+  end
+  local cached = cache[key]
+  if cached then
+    if sel.row and cached.anchor.row ~= sel.row then
+      cached.anchor.row, cached.anchor.mark = sel.row, nil
+    end
+    cached.anchor.win = sel.win
+    return ui.show(cached)
+  end
+
+  local model = cfg().model
+  local tick = api.nvim_buf_get_changedtick(sel.buf)
+  local kind = question and ("“" .. vim.fn.strcharpart(question, 0, 50) .. "”") or (detailed and "Detailed" or nil)
+  local view = {
+    id = key,
+    kind = kind,
+    where = sel.where,
+    anchor = { buf = sel.buf, win = sel.win, row = sel.row or sel.last },
+    highlight = { buf = sel.buf, first = sel.first, last = sel.last },
+    loading = true,
+    lines = { "_Asking " .. model .. "…_" },
+    hints = "q cancel",
+    keys = {
+      m = function(win)
+        if detailed then
+          return
+        end
+        if api.nvim_buf_get_changedtick(sel.buf) ~= tick then
+          return vim.notify("Explai: code changed. Select it again for a detailed explanation.", vim.log.levels.INFO)
+        end
+        ui.close()
+        sel.win = win
+        api.nvim_set_current_win(win)
+        M.run(sel, true, question)
+      end,
+    },
+  }
+
+  if detailed then
+    view.keys.m = nil
+  end
+  view.messages = {
+    { role = "system", content = SYSTEM },
+    { role = "user", content = build_prompt(sel, detailed, question) },
+  }
+  stream(view)
 end
 
 return M

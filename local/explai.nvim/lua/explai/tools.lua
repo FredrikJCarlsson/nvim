@@ -365,8 +365,9 @@ function M.agent(ctx, messages, final)
     local last = step == MAX_STEPS
     local err, msg = await(function(cb)
       ctx.cancel = copilot.complete({
-        model = require("explai").config.model,
-        temperature = 0.1,
+        model = ctx.settings.model,
+        reasoning_effort = ctx.settings.effort,
+        responses = ctx.settings.responses,
         messages = messages,
         tools = last and { final } or tools,
         tool_choice = last and { type = "function", ["function"] = { name = final_name } } or "auto",

@@ -4,3 +4,6 @@
 local opt = vim.opt
 
 vim.g.snacks_animate = false
+
+-- Let copilot.lua draw inline suggestions while Blink handles ordinary completions.
+vim.g.ai_cmp = false

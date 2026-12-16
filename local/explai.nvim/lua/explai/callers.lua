@@ -92,7 +92,7 @@ local function innermost(symbols, row, col)
 end
 
 --- Function at/around the cursor: {name, row, item?, body_first, body_last}
-local function find_target(buf, win)
+local function find_target(buf, win, word)
   local cursor = api.nvim_win_get_cursor(win)
   local row, col = cursor[1] - 1, cursor[2]
   local uri = vim.uri_from_bufnr(buf)
@@ -140,7 +140,6 @@ local function find_target(buf, win)
   end
 
   -- 4. No language server: go by the word under the cursor and let the model search.
-  local word = vim.fn.expand("<cword>")
   if word ~= "" then
     return { name = word, row = row, first = row, last = row }
   end
@@ -302,8 +301,7 @@ function M.run(focus)
   util.run(function()
     local buf, win = api.nvim_get_current_buf(), api.nvim_get_current_win()
     local root = util.root(buf)
-    local model = require("explai").config.model
-    local ctx = { buf = buf, root = root, cancelled = false }
+    local ctx = { buf = buf, root = root, cancelled = false, settings = require("explai").settings() }
     local id = "callers:" .. vim.uv.hrtime()
     ctx.status = function(text)
       ui.status(id, text)
@@ -327,7 +325,7 @@ function M.run(focus)
     ui.show(view)
     local started = vim.uv.hrtime()
 
-    local target = find_target(buf, win)
+    local target = find_target(buf, win, view.where)
     if ctx.cancelled then
       return
     end
@@ -385,7 +383,7 @@ function M.run(focus)
       return vim.notify("Explai: " .. (err and tostring(err) or ("couldn't work out how " .. target.name .. " is reached.")), vim.log.levels.WARN)
     end
 
-    local out = render(flow, target, root, focus, model, (vim.uv.hrtime() - started) / 1e9)
+    local out = render(flow, target, root, focus, ctx.settings.label, (vim.uv.hrtime() - started) / 1e9)
     if #out.qf > 0 then
       vim.fn.setqflist({}, " ", { title = "Explai: callers of " .. target.name, items = out.qf })
     end

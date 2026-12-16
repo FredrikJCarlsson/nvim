@@ -6,6 +6,7 @@
 -- on stdin (`-K -`) and the request body through a temp file.
 local util = require("explai.util")
 
+local responses = require("explai.responses")
 local M = {}
 
 local token_cache ---@type {token:string, expires_at:integer, api:string}?
@@ -128,6 +129,15 @@ local function post(tok, path, body, stream, on_stdout, on_exit)
   end)
 end
 
+local function prepare(body, stream)
+  if body.responses then
+    return "/responses", responses.request(body, stream)
+  end
+  local chat = vim.tbl_extend("force", body, { stream = stream })
+  chat.responses = nil
+  return "/chat/completions", chat
+end
+
 --- Stream a chat completion. on_delta(text) per chunk, on_done(err). Returns a cancel function.
 function M.stream(body, on_delta, on_done)
   local job, cancelled = nil, false
@@ -138,9 +148,10 @@ function M.stream(body, on_delta, on_done)
     if err then
       return on_done(err)
     end
-    body = vim.tbl_extend("force", body, { stream = true })
+    local path, request = prepare(body, true)
+    local failure
     local pending, raw, got_data = "", {}, false
-    job = post(tok, "/chat/completions", body, true, function(_, data)
+    job = post(tok, path, request, true, function(_, data)
       if not data then
         return
       end
@@ -155,11 +166,18 @@ function M.stream(body, on_delta, on_done)
         pending = pending:sub(nl + 1)
         local payload = line:match("^data:%s?(.*)$")
         if payload and payload ~= "[DONE]" then
-          got_data = true
-          local ev = util.decode(payload)
-          for _, choice in ipairs(type(ev) == "table" and ev.choices or {}) do
+          local ev = util.decode(payload) or {}
+          if ev.type == "response.failed" or ev.type == "error" or (ev.error and ev.error ~= vim.NIL) then
+            failure = api_error(vim.json.encode(ev.response or ev))
+          end
+          local choices = ev.choices or {}
+          if ev.type == "response.output_text.delta" then
+            choices = { { delta = { content = ev.delta } } }
+          end
+          for _, choice in ipairs(choices) do
             local text = choice.delta and choice.delta.content
             if type(text) == "string" and text ~= "" then
+              got_data = true
               vim.schedule(function()
                 if not cancelled then
                   on_delta(text)
@@ -176,6 +194,8 @@ function M.stream(body, on_delta, on_done)
         end
         if r.code ~= 0 then
           on_done("curl failed: " .. util.trim(r.stderr or ""))
+        elseif failure then
+          on_done(failure)
         elseif not got_data then
           if (table.concat(raw)):find("unauthorized", 1, true) then
             token_cache = nil
@@ -206,8 +226,8 @@ function M.complete(body, cb)
     if err then
       return cb(err)
     end
-    body = vim.tbl_extend("force", body, { stream = false })
-    job = post(tok, "/chat/completions", body, false, nil, function(r)
+    local path, request = prepare(body, false)
+    job = post(tok, path, request, false, nil, function(r)
       vim.schedule(function()
         if cancelled then
           return
@@ -216,6 +236,14 @@ function M.complete(body, cb)
           return cb("curl failed: " .. util.trim(r.stderr or ""))
         end
         local data = util.decode(r.stdout or "")
+        if
+          path == "/responses"
+          and type(data) == "table"
+          and type(data.output) == "table"
+          and (not data.error or data.error == vim.NIL)
+        then
+          return cb(nil, responses.message(data.output))
+        end
         if type(data) ~= "table" or type(data.choices) ~= "table" then
           if (r.stdout or ""):find("unauthorized", 1, true) then
             token_cache = nil
@@ -267,7 +295,12 @@ function M.models(cb)
         for _, m in ipairs(data.data) do
           local caps = m.capabilities or {}
           if caps.type == "chat" and m.model_picker_enabled ~= false then
-            table.insert(list, { id = m.id, name = m.name or m.id })
+            table.insert(list, {
+              id = m.id,
+              name = m.name or m.id,
+              supports = caps.supports,
+              endpoints = m.supported_endpoints,
+            })
           end
         end
         cb(nil, list)

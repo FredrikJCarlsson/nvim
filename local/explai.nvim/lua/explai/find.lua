@@ -37,7 +37,7 @@ local REPORT = {
   },
 }
 
-local function show_result(r, query, all)
+local function show_result(r, query, all, label)
   local win = api.nvim_get_current_win()
   vim.cmd("normal! m'")
   vim.cmd.edit(vim.fn.fnameescape(r.abs))
@@ -53,7 +53,7 @@ local function show_result(r, query, all)
   local others = #all - 1
   local name = vim.fn.fnamemodify(r.abs, ":t")
   ui.show({
-    id = "find:" .. r.abs .. ":" .. first,
+    id = vim.json.encode({ "find", r.abs, first, last, query }),
     kind = "Found",
     where = ("%s:%s"):format(name, first == last and first + 1 or ("%d–%d"):format(first + 1, last + 1)),
     anchor = { buf = buf, win = win, row = first },
@@ -69,9 +69,9 @@ local function show_result(r, query, all)
     plain = r.title .. "\n" .. r.reason,
     hints = (others > 0 and (("]q %d other match%s · "):format(others, others > 1 and "es" or "")) or "")
       .. "e explain · q close",
-    meta = require("explai").config.model,
+    meta = label,
     keys = {
-      e = function()
+      e = function(win)
         ui.close()
         api.nvim_set_current_win(win)
         require("explai.explain").run({
@@ -100,7 +100,7 @@ function M.run(query)
 
     local buf, win = api.nvim_get_current_buf(), api.nvim_get_current_win()
     local root = util.root(buf)
-    local ctx = { buf = buf, root = root, cancelled = false }
+    local ctx = { buf = buf, root = root, cancelled = false, settings = require("explai").settings() }
     local id = "find-progress:" .. vim.uv.hrtime()
     ctx.status = function(text)
       ui.status(id, text)
@@ -177,7 +177,7 @@ function M.run(query)
       api.nvim_set_current_win(win)
     end
     if #results == 1 then
-      return show_result(results[1], query, results)
+      return show_result(results[1], query, results, ctx.settings.label)
     end
     vim.ui.select(results, {
       prompt = "Explai: " .. util.truncate(query, 60),
@@ -186,7 +186,7 @@ function M.run(query)
       end,
     }, function(choice)
       if choice then
-        show_result(choice, query, results)
+        show_result(choice, query, results, ctx.settings.label)
       end
     end)
   end)
